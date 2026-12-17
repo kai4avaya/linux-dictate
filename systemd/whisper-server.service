@@ -1,0 +1,10 @@
+[Unit]
+Description=whisper.cpp server for dictation
+
+[Service]
+EnvironmentFile=-%h/.config/dictate/env
+ExecStart=/bin/sh -c 'exec ${DICTATE_WHISPER_SERVER:-whisper-server} -m "$DICTATE_MODEL" --host 127.0.0.1 --port 8177'
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

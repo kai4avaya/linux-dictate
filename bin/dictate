@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# dictate — toggle continuous dictation on Linux. The first press starts a background loop that
+# records short slices, transcribes each one through a local whisper.cpp server while the next
+# slice records, and types the text in order. A second press stops after the current slice.
+set -uo pipefail
+
+SERVER="${DICTATE_SERVER:-http://127.0.0.1:8177/inference}"
+CHUNK="${DICTATE_CHUNK:-3}"                          # seconds per slice
+TYPER="${DICTATE_TYPER:-ydotool type}"               # command that types its last argument
+RUN="${XDG_RUNTIME_DIR:-/tmp}/dictate"
+PID="$RUN.pid"
+WORK="$RUN.d"
+LOG="$RUN.log"
+
+if command -v pw-record >/dev/null; then
+  record() { timeout --signal=INT "$CHUNK" pw-record --rate 16000 --channels 1 "$1" >/dev/null 2>&1; }
+else
+  record() { timeout --signal=INT "$CHUNK" arecord -q -f S16_LE -r 16000 -c 1 "$1" >/dev/null 2>&1; }
+fi
+
+is_noise() {
+  case "${1,,}" in
+    ""|you|"you."|"thank you"|"thank you."|"thanks for watching!"|"thanks for watching.") return 0 ;;
+  esac
+  return 1
+}
+
+# Types transcripts in slice order, waiting for each one, until the recorder reports its total.
+typer() {
+  local next=0 text cmd
+  read -ra cmd <<< "$TYPER"
+  while :; do
+    if [[ -f "$WORK/total" ]] && (( next >= $(cat "$WORK/total") )); then return; fi
+    if [[ -f "$WORK/$next.txt" ]]; then
+      text=$(cat "$WORK/$next.txt")
+      if ! is_noise "$text"; then
+        echo "$(date +%T) typed: $text" >> "$LOG"
+        "${cmd[@]}" "$text " || echo "$(date +%T) typing failed" >> "$LOG"
+      else
+        echo "$(date +%T) skipped: [$text]" >> "$LOG"
+      fi
+      next=$((next + 1))
+    else
+      sleep 0.2
+    fi
+  done
+}
+
+run_loop() {
+  mkdir -p "$WORK"; rm -f "$WORK"/*
+  echo $$ > "$PID"
+  local stop=0 n=0
+  trap 'stop=1' TERM INT HUP
+
+  typer &
+  while (( ! stop )); do
+    record "$WORK/$n.wav"
+    (
+      curl -s --max-time 60 -F "file=@$WORK/$n.wav" -F response_format=text "$SERVER" \
+        | sed -E 's/\[[A-Za-z_ ]+\]//g; s/\([A-Za-z_ ]+\)//g; s/^ +| +$//g' | tr -s ' \n' ' ' | sed -E 's/^ +| +$//g' \
+        > "$WORK/$n.tmp"
+      mv "$WORK/$n.tmp" "$WORK/$n.txt"
+      rm -f "$WORK/$n.wav"
+    ) &
+    n=$((n + 1))
+  done
+
+  echo "$n" > "$WORK/total"
+  wait
+  rm -rf "$WORK" "$PID"
+}
+
+if [[ "${1:-}" == "--loop" ]]; then
+  run_loop
+  exit 0
+fi
+
+if [[ -f "$PID" ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+  kill -TERM "$(cat "$PID")"
+  exit 0
+fi
+
+if ! curl -s -o /dev/null --max-time 2 "${SERVER%/inference}/"; then
+  echo "dictate: whisper server is not reachable at $SERVER" >&2
+  exit 1
+fi
+
+setsid "$0" --loop >/dev/null 2>&1 &
