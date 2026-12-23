@@ -11,6 +11,9 @@ from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "dictate.pid")
+KDE_SHORTCUTS = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "kglobalshortcutsrc"
+)
 DICTATE = shutil.which("dictate") or os.path.expanduser("~/.local/bin/dictate")
 
 
@@ -21,6 +24,26 @@ def running() -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def shortcut() -> str:
+    """The key bound to dictate: $DICTATE_SHORTCUT if set, else KDE's custom shortcut, else ""."""
+    if os.environ.get("DICTATE_SHORTCUT"):
+        return os.environ["DICTATE_SHORTCUT"]
+    try:
+        with open(KDE_SHORTCUTS, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    in_section = False
+    for line in lines:
+        if line.startswith("["):
+            in_section = line.strip() == "[services][dictate.desktop]"
+        elif in_section and line.startswith("_launch="):
+            # Alternative keys are separated by a literal \t.
+            keys = [k for k in line.split("=", 1)[1].split("\\t") if k and k != "none"]
+            return " or ".join(keys)
+    return ""
 
 
 def dot(color: str) -> QIcon:
@@ -45,7 +68,6 @@ def main() -> int:
 
     icon_on, icon_off = dot("#e53935"), dot("#9e9e9e")
     tray = QSystemTrayIcon(icon_off)
-    tray.setToolTip("Dictation: off")
 
     menu = QMenu()
     toggle_action = QAction("Start / stop dictation")
@@ -60,14 +82,18 @@ def main() -> int:
         lambda reason: toggle() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
     )
 
-    state = {"on": None}
+    state = {"on": None, "key": None}
 
     def refresh() -> None:
-        on = running()
-        if on != state["on"]:
-            state["on"] = on
-            tray.setIcon(icon_on if on else icon_off)
-            tray.setToolTip("Dictation: ON (recording)" if on else "Dictation: off")
+        on, key = running(), shortcut()
+        if (on, key) == (state["on"], state["key"]):
+            return
+        state.update(on=on, key=key)
+        verb = "Stop" if on else "Start"
+        tray.setIcon(icon_on if on else icon_off)
+        tip = "Dictation: ON (recording)" if on else "Dictation: off"
+        tray.setToolTip(f"{tip}\n{key} to {verb.lower()}" if key else tip)
+        toggle_action.setText(f"{verb} dictation ({key})" if key else f"{verb} dictation")
 
     timer = QTimer()
     timer.timeout.connect(refresh)

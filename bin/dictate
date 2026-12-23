@@ -65,6 +65,9 @@ run_loop() {
     n=$((n + 1))
   done
 
+  # Another key press while stopping must not interrupt `wait`: that would delete the work
+  # directory early and leave the typer running forever, typing later sessions twice.
+  trap '' TERM INT HUP
   echo "$n" > "$WORK/total"
   wait
   rm -rf "$WORK" "$PID"

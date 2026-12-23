@@ -40,6 +40,10 @@ Bind any key to `~/.local/bin/dictate` in your desktop's shortcut settings.
 Some laptops send a media keycode for the F-row (for example F12 sending *Bookmarks*). If a
 key does nothing, press it and check what key name your desktop records.
 
+The tray tooltip and menu show the bound key. On KDE it is read from your shortcut settings (the
+custom shortcut must be named `dictate`); on other desktops, set `DICTATE_SHORTCUT` (for example
+`Super+D`) in the tray's environment.
+
 ## Settings
 
 Environment variables, read by `dictate` at each start:
