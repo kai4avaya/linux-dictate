@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 *.bin
 *.wav
+engine/target/
+engine/vendor/

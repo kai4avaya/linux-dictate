@@ -3,7 +3,8 @@
 Push-to-talk style dictation for Linux desktops, fully local. Press a key to start,
 press it again to stop; text is typed into whatever window has focus as you speak.
 
-- **Engine:** [whisper.cpp](https://github.com/ggml-org/whisper.cpp), run as a local server so the model stays loaded.
+- **Engine:** [tinyasr](https://github.com/dkaraush/tinyasr), streaming on the CPU; each sentence is typed once it is final.
+- **Fallback engine (optional):** [whisper.cpp](https://github.com/ggml-org/whisper.cpp), run as a local server.
 - **Typing:** [ydotool](https://github.com/ReimuNotDead/ydotool) (works on Wayland and X11, through the kernel input layer).
 - **Recording:** PipeWire (`pw-record`), with `arecord` as a fallback.
 - **Tray indicator (optional):** a small PyQt6 app that shows a red dot while dictating.
@@ -12,22 +13,33 @@ press it again to stop; text is typed into whatever window has focus as you spea
 
 | Tool | Arch / CachyOS | Debian / Ubuntu |
 |---|---|---|
-| whisper.cpp server (`whisper-server`) | `whisper-cpp` | build from source |
+| Rust (`cargo`, 2024 edition) and `git` | `rust` `git` | [rustup](https://rustup.rs), `git` |
 | ydotool | `ydotool` | `ydotool` |
 | PipeWire recorder (`pw-record`) | `pipewire` | `pipewire-bin` |
 | PyQt6 (tray only) | `python-pyqt6` | `python3-pyqt6` |
+| whisper.cpp server (`whisper-server`, fallback only) | `whisper-cpp` | build from source |
 
 ## Install
 
 ```sh
 git clone https://github.com/kai4avaya/linux-dictate
 cd linux-dictate
-./install.sh                       # DICTATE_MODEL_NAME=small.en ./install.sh for better accuracy
+./install.sh
 sudo usermod -aG input "$USER"     # ydotool needs this; log out and back in afterwards
 ```
 
-`install.sh` downloads the model, installs the scripts to `~/.local/bin`, and enables the
-`whisper-server` user service on `127.0.0.1:8177`.
+`install.sh` downloads tinyasr and its English model, builds `dictate-stream`, and installs everything to
+`~/.local/bin`. If `whisper-server` is present it also sets up the Whisper fallback, without starting it.
+
+## Switch engine
+
+```sh
+dictate --use whisper    # starts the whisper-server user service on 127.0.0.1:8177
+dictate --use tinyasr    # back to the default; stops whisper-server
+```
+
+The choice is saved in `~/.config/dictate/env` and applies from the next start. Only the engine in use
+runs: tinyasr needs no server.
 
 ## Bind a key
 
@@ -50,28 +62,32 @@ Environment variables, read by `dictate` at each start:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DICTATE_SERVER` | `http://127.0.0.1:8177/inference` | whisper.cpp server endpoint |
-| `DICTATE_CHUNK` | `3` | seconds per audio slice (lower = faster text, more split words) |
+| `DICTATE_ENGINE` | saved choice, else `tinyasr` | `tinyasr` or `whisper` |
+| `DICTATE_SERVER` | `http://127.0.0.1:8177/inference` | Whisper only: server endpoint |
+| `DICTATE_CHUNK` | `3` | Whisper only: seconds per audio slice (lower = faster text, more split words) |
 | `DICTATE_TYPER` | `ydotool type` | command that types its last argument; e.g. `wtype` on wlroots compositors |
 
-Each slice is transcribed in the background while the next one records, and results are typed in order.
+With Whisper, each slice is transcribed in the background while the next one records, and results are typed in order.
 Silence and sound tags such as `(wind blowing)` or `[BLANK_AUDIO]` are dropped, and short noise
 phrases Whisper invents for silence (for example "you") are skipped.
 
 ## Logs
 
-Each typed or skipped slice is appended to `$XDG_RUNTIME_DIR/dictate.log`.
+Everything typed (and each slice Whisper skips) is appended to `$XDG_RUNTIME_DIR/dictate.log`.
 
 ## Limits
 
-- Dictation runs in slices, so text appears a few seconds after you speak, not word by word.
-- Words that fall on a slice boundary can be split or misheard. Longer slices are more accurate but slower.
-- The model runs on the CPU by default. A GPU build of whisper.cpp is faster but not configured here.
+- Text appears a sentence at a time, when you pause or start the next sentence, not word by word. Speech
+  without a sentence end is typed after about 20 seconds.
+- Rare names and technical terms can be misspelled.
+- Whisper works in slices: words on a slice boundary can be split or misheard. Larger models than `base.en`
+  may be too slow for live use on a laptop CPU.
 
 ## Uninstall
 
 ```sh
 systemctl --user disable --now whisper-server
-rm -f ~/.local/bin/dictate ~/.local/bin/dictate-tray ~/.config/autostart/dictate-tray.desktop \
+rm -f ~/.local/bin/dictate ~/.local/bin/dictate-stream ~/.local/bin/dictate-tray ~/.config/autostart/dictate-tray.desktop \
       ~/.config/systemd/user/whisper-server.service ~/.config/dictate/env
+rm -rf ~/.local/share/tinyasr
 ```
