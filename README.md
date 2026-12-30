@@ -3,7 +3,7 @@
 Push-to-talk style dictation for Linux desktops, fully local. Press a key to start,
 press it again to stop; text is typed into whatever window has focus as you speak.
 
-- **Engine:** [tinyasr](https://github.com/dkaraush/tinyasr), streaming on the CPU; each sentence is typed once it is final.
+- **Engine:** [tinyasr](https://github.com/dkaraush/tinyasr), streaming on the CPU; words are typed as you speak.
 - **Fallback engine (optional):** [whisper.cpp](https://github.com/ggml-org/whisper.cpp), run as a local server.
 - **Typing:** [ydotool](https://github.com/ReimuNotDead/ydotool) (works on Wayland and X11, through the kernel input layer).
 - **Recording:** PipeWire (`pw-record`), with `arecord` as a fallback.
@@ -63,9 +63,10 @@ Environment variables, read by `dictate` at each start:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DICTATE_ENGINE` | saved choice, else `tinyasr` | `tinyasr` or `whisper` |
+| `DICTATE_SETTLE` | `3` | tinyasr only: how many later words must be heard before a word is typed (lower = faster, more mistakes); `sentence` waits for whole sentences |
 | `DICTATE_SERVER` | `http://127.0.0.1:8177/inference` | Whisper only: server endpoint |
 | `DICTATE_CHUNK` | `3` | Whisper only: seconds per audio slice (lower = faster text, more split words) |
-| `DICTATE_TYPER` | `ydotool type` | command that types its last argument; e.g. `wtype` on wlroots compositors |
+| `DICTATE_TYPER` | `ydotool type`, sped up | command that types its last argument; e.g. `wtype` on wlroots compositors |
 
 With Whisper, each slice is transcribed in the background while the next one records, and results are typed in order.
 Silence and sound tags such as `(wind blowing)` or `[BLANK_AUDIO]` are dropped, and short noise
@@ -77,8 +78,8 @@ Everything typed (and each slice Whisper skips) is appended to `$XDG_RUNTIME_DIR
 
 ## Limits
 
-- Text appears a sentence at a time, when you pause or start the next sentence, not word by word. Speech
-  without a sentence end is typed after about 20 seconds.
+- Words appear a second or two after you say them; the last few of a sentence come when you pause.
+- Typed text is never corrected, so a word the engine changes its mind about later stays as it was.
 - Rare names and technical terms can be misspelled.
 - Whisper works in slices: words on a slice boundary can be split or misheard. Larger models than `base.en`
   may be too slow for live use on a laptop CPU.

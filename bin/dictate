@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # dictate — toggle continuous dictation on Linux. The first press starts listening, a second press
 # stops. Two engines (switch with `dictate --use tinyasr|whisper`):
-#   tinyasr  streams the microphone through dictate-stream and types each sentence when it is final.
+#   tinyasr  streams the microphone through dictate-stream and types words as they settle.
 #   whisper  records short slices, transcribes each one through a local whisper.cpp server while the
 #            next slice records, and types the text in order; stops after the current slice.
 set -uo pipefail
@@ -16,7 +16,13 @@ STREAM="$(dirname "$(readlink -f "$0")")/dictate-stream"
 
 SERVER="${DICTATE_SERVER:-http://127.0.0.1:8177/inference}"
 CHUNK="${DICTATE_CHUNK:-3}"                          # seconds per slice
-TYPER="${DICTATE_TYPER:-ydotool type}"               # command that types its last argument
+SETTLE="${DICTATE_SETTLE:-3}"                        # tinyasr: later words to hear before typing a word
+TYPER="${DICTATE_TYPER:-}"                           # command that types its last argument
+if [[ -z "$TYPER" ]]; then
+  TYPER="ydotool type"
+  # The default 40 ms per key falls behind speech; old ydotool versions lack these options.
+  [[ "$(ydotool type --help 2>&1)" == *--key-hold* ]] && TYPER="ydotool type --key-delay 5 --key-hold 5"
+fi
 RUN="${XDG_RUNTIME_DIR:-/tmp}/dictate"
 PID="$RUN.pid"
 WORK="$RUN.d"
@@ -86,7 +92,7 @@ run_loop() {
 }
 
 # Microphone -> dictate-stream -> typer. Stopping ends only the recorder; the engine then sees the end
-# of the audio, writes the last sentence, and the typer finishes by itself.
+# of the audio, writes the remaining words, and the typer finishes by itself.
 run_stream() {
   local cmd text recorder typing
   read -ra cmd <<< "$TYPER"
@@ -94,17 +100,17 @@ run_stream() {
   echo $$ > "$PID"
   mkfifo "$WORK/audio"
 
-  "$STREAM" "$TINYASR_DIR/en-ru-uk.tzf" "$TINYASR_DIR/silero_vad.onnx" < "$WORK/audio" 2>> "$LOG" \
+  "$STREAM" "$TINYASR_DIR/en-ru-uk.tzf" "$TINYASR_DIR/silero_vad.onnx" "$SETTLE" < "$WORK/audio" 2>> "$LOG" \
     | while IFS= read -r text; do
         echo "$(date +%T) typed: $text" >> "$LOG"
-        "${cmd[@]}" "$text " < /dev/null || echo "$(date +%T) typing failed" >> "$LOG"
+        "${cmd[@]}" "$text" < /dev/null || echo "$(date +%T) typing failed" >> "$LOG"
       done &
   typing=$!
   "${RECORD_RAW[@]}" > "$WORK/audio" 2>> "$LOG" &
   recorder=$!
   trap 'kill -TERM "$recorder" 2>/dev/null' TERM INT HUP
 
-  # A signal interrupts `wait`, so wait again until the last sentence has been typed.
+  # A signal interrupts `wait`, so wait again until the remaining words have been typed.
   while kill -0 "$typing" 2>/dev/null; do wait "$typing"; done
   kill -TERM "$recorder" 2>/dev/null
   rm -rf "$WORK" "$PID"
