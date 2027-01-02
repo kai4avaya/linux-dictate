@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Whisper engine: sends short slices of audio to a local whisper.cpp server. See ../README.md for the commands.
+# Settings: DICTATE_CHUNK, DICTATE_SERVER, DICTATE_MODEL (the server's model file)
+set -uo pipefail
+SERVER="${DICTATE_SERVER:-http://127.0.0.1:8177/inference}"
+CHUNK="${DICTATE_CHUNK:-3}"
+UNIT=whisper-server.service
+
+up() { curl -s -o /dev/null --max-time 2 "${SERVER%/inference}/"; }
+
+is_noise() { # phrases Whisper invents for silence
+  case "${1,,}" in
+    ""|you|"you."|"thank you"|"thank you."|"thanks for watching!"|"thanks for watching.") return 0 ;;
+  esac
+  return 1
+}
+
+le32() { # 32-bit little-endian integer
+  local i hex=""
+  for i in 0 8 16 24; do hex+=$(printf '\\x%02x' $(($1 >> i & 255))); done
+  printf '%b' "$hex"
+}
+
+to_wav() { # raw 16 kHz mono s16le file -> WAV on stdout
+  local size; size=$(stat -c %s "$1")
+  printf RIFF; le32 $((size + 36)); printf 'WAVEfmt '; le32 16
+  printf '\x01\x00\x01\x00'; le32 16000; le32 32000; printf '\x02\x00\x10\x00data'; le32 "$size"
+  cat "$1"
+}
+
+run() {
+  local n=0 text
+  DIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/dictate-whisper.XXXXXX") || exit 1
+  trap 'rm -rf "${DIR:?}"' EXIT
+  # Cut the audio into slices in the background, so that recording never waits for the server.
+  {
+    trap - EXIT
+    i=0
+    while head -c $((CHUNK * 32000)) > "$DIR/part" && [[ -s "$DIR/part" ]]; do
+      mv "$DIR/part" "$DIR/$i.raw"; i=$((i + 1))
+    done
+    touch "$DIR/end"
+  } <&0 &
+  while :; do
+    if [[ -f "$DIR/$n.raw" ]]; then
+      text=$(to_wav "$DIR/$n.raw" | curl -s --max-time 60 -F "file=@-;filename=slice.wav" -F response_format=text "$SERVER" \
+        | tr -s ' \n' ' ' | sed -E 's/\[[A-Za-z_ ]+\]//g; s/\([A-Za-z_ ]+\)//g; s/ +/ /g; s/^ +| +$//g')
+      : > "$DIR/$n.raw" # the folder goes at the end; free the space now
+      n=$((n + 1))
+      is_noise "$text" || printf '%s \n' "$text"
+    elif [[ -f "$DIR/end" && ! -f "$DIR/$n.raw" ]]; then
+      break
+    else
+      sleep 0.1
+    fi
+  done
+}
+
+case "${1:-}" in
+  check) up || { echo "whisper server is not reachable at $SERVER — run: dictate --use whisper" >&2; exit 1; } ;;
+  start)
+    systemctl --user enable --now "$UNIT" || exit 1
+    for _ in {1..50}; do up && exit 0; sleep 0.2; done
+    echo "whisper server did not start: journalctl --user -u $UNIT" >&2; exit 1 ;;
+  stop)
+    if systemctl --user is-active -q "$UNIT" || systemctl --user is-enabled -q "$UNIT" 2>/dev/null; then
+      systemctl --user disable --now "$UNIT"
+    fi ;;
+  run) run ;;
+  *) echo "usage: engine check|start|stop|run" >&2; exit 2 ;;
+esac

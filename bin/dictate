@@ -1,91 +1,109 @@
 #!/usr/bin/env bash
-# dictate — toggle continuous dictation on Linux. The first press starts a background loop that
-# records short slices, transcribes each one through a local whisper.cpp server while the next
-# slice records, and types the text in order. A second press stops after the current slice.
+# dictate — toggle dictation on Linux: the first press starts listening, a second press stops.
+#   microphone -> speech engine -> typed text
+# Engines are folders in $ENGINES (see engines/README.md in the repository); nothing here depends on
+# which one is used.
 set -uo pipefail
 
-SERVER="${DICTATE_SERVER:-http://127.0.0.1:8177/inference}"
-CHUNK="${DICTATE_CHUNK:-3}"                          # seconds per slice
-TYPER="${DICTATE_TYPER:-ydotool type}"               # command that types its last argument
+# Saved settings; variables already in the environment win.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/env"
+if [[ -f "$CONFIG" ]]; then
+  while IFS='=' read -r key value; do
+    [[ "$key" =~ ^DICTATE_[A-Z_]+$ && -z "${!key:-}" ]] && export "$key=$value"
+  done < "$CONFIG"
+fi
+
+ENGINES="${DICTATE_ENGINES:-$HOME/.local/share/dictate/engines}"
+ENGINE="${DICTATE_ENGINE:-tinyasr}"
 RUN="${XDG_RUNTIME_DIR:-/tmp}/dictate"
 PID="$RUN.pid"
 WORK="$RUN.d"
 LOG="$RUN.log"
 
-if command -v pw-record >/dev/null; then
-  record() { timeout --signal=INT "$CHUNK" pw-record --rate 16000 --channels 1 "$1" >/dev/null 2>&1; }
-else
-  record() { timeout --signal=INT "$CHUNK" arecord -q -f S16_LE -r 16000 -c 1 "$1" >/dev/null 2>&1; }
-fi
+fail() { echo "dictate: $*" >&2; exit 1; }
+engine() { "$ENGINES/$1/engine" "$2"; }             # engine NAME check|start|stop|run
+installed() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ && -x "$ENGINES/$1/engine" ]]; }
 
-is_noise() {
-  case "${1,,}" in
-    ""|you|"you."|"thank you"|"thank you."|"thanks for watching!"|"thanks for watching.") return 0 ;;
-  esac
-  return 1
-}
-
-# Types transcripts in slice order, waiting for each one, until the recorder reports its total.
-typer() {
-  local next=0 text cmd
-  read -ra cmd <<< "$TYPER"
-  while :; do
-    if [[ -f "$WORK/total" ]] && (( next >= $(cat "$WORK/total") )); then return; fi
-    if [[ -f "$WORK/$next.txt" ]]; then
-      text=$(cat "$WORK/$next.txt")
-      if ! is_noise "$text"; then
-        echo "$(date +%T) typed: $text" >> "$LOG"
-        "${cmd[@]}" "$text " || echo "$(date +%T) typing failed" >> "$LOG"
-      else
-        echo "$(date +%T) skipped: [$text]" >> "$LOG"
-      fi
-      next=$((next + 1))
-    else
-      sleep 0.2
-    fi
+list() {
+  local dir name
+  for dir in "$ENGINES"/*/; do
+    name=$(basename "$dir")
+    installed "$name" || continue
+    if [[ "$name" == "$ENGINE" ]]; then echo "* $name (in use)"; else echo "  $name"; fi
   done
 }
 
+# Switch engine: only the one in use is left running.
+use() {
+  local dir name
+  installed "$1" || { echo "dictate: no engine \"$1\". Installed:" >&2; list >&2; exit 1; }
+  engine "$1" start && engine "$1" check || fail "$1 did not start; still using $ENGINE"
+  for dir in "$ENGINES"/*/; do
+    name=$(basename "$dir")
+    if [[ "$name" != "$1" ]] && installed "$name"; then engine "$name" stop; fi
+  done
+  mkdir -p "$(dirname "$CONFIG")"; touch "$CONFIG"
+  sed -i '/^DICTATE_ENGINE=/d' "$CONFIG"
+  echo "DICTATE_ENGINE=$1" >> "$CONFIG"
+  echo "dictate: now using $1"
+}
+
+# Stopping ends only the recorder; the engine then sees the end of the audio, writes the remaining
+# words, and the typer finishes by itself.
 run_loop() {
-  mkdir -p "$WORK"; rm -f "$WORK"/*
+  local cmd text recorder typing record typer="${DICTATE_TYPER:-}"
+  if command -v pw-record >/dev/null; then
+    record=(pw-record --raw --format s16 --rate 16000 --channels 1 -)
+  else
+    record=(arecord -q -t raw -f S16_LE -r 16000 -c 1)
+  fi
+  if [[ -z "$typer" ]]; then
+    typer="ydotool type"
+    # The default 40 ms per key falls behind speech; old ydotool versions lack these options.
+    [[ "$(ydotool type --help 2>&1)" == *--key-hold* ]] && typer="ydotool type --key-delay 5 --key-hold 5"
+  fi
+  read -ra cmd <<< "$typer"
+  mkdir -p "$WORK"; rm -f "${WORK:?}/audio"
   echo $$ > "$PID"
-  local stop=0 n=0
-  trap 'stop=1' TERM INT HUP
+  mkfifo "$WORK/audio"
 
-  typer &
-  while (( ! stop )); do
-    record "$WORK/$n.wav"
-    (
-      curl -s --max-time 60 -F "file=@$WORK/$n.wav" -F response_format=text "$SERVER" \
-        | sed -E 's/\[[A-Za-z_ ]+\]//g; s/\([A-Za-z_ ]+\)//g; s/^ +| +$//g' | tr -s ' \n' ' ' | sed -E 's/^ +| +$//g' \
-        > "$WORK/$n.tmp"
-      mv "$WORK/$n.tmp" "$WORK/$n.txt"
-      rm -f "$WORK/$n.wav"
-    ) &
-    n=$((n + 1))
-  done
+  engine "$ENGINE" run < "$WORK/audio" 2>> "$LOG" \
+    | while IFS= read -r text; do
+        echo "$(date +%T) typed: $text" >> "$LOG"
+        "${cmd[@]}" "$text" < /dev/null || echo "$(date +%T) typing failed" >> "$LOG"
+      done &
+  typing=$!
+  "${record[@]}" > "$WORK/audio" 2>> "$LOG" &
+  recorder=$!
+  trap 'kill -TERM "$recorder" 2>/dev/null' TERM INT HUP
 
-  # Another key press while stopping must not interrupt `wait`: that would delete the work
-  # directory early and leave the typer running forever, typing later sessions twice.
-  trap '' TERM INT HUP
-  echo "$n" > "$WORK/total"
-  wait
-  rm -rf "$WORK" "$PID"
+  # A signal interrupts `wait`, so wait again until the remaining words have been typed.
+  while kill -0 "$typing" 2>/dev/null; do wait "$typing"; done
+  kill -TERM "$recorder" 2>/dev/null
+  rm -rf "${WORK:?}" "${PID:?}"
 }
 
-if [[ "${1:-}" == "--loop" ]]; then
-  run_loop
-  exit 0
-fi
+toggle() {
+  if [[ -f "$PID" ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+    kill -TERM "$(cat "$PID")"
+    exit 0
+  fi
+  installed "$ENGINE" || fail "engine \"$ENGINE\" is not installed — run ./install.sh $ENGINE"
+  engine "$ENGINE" check || exit 1
+  setsid "$0" --loop >/dev/null 2>&1 &
+}
 
-if [[ -f "$PID" ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
-  kill -TERM "$(cat "$PID")"
-  exit 0
-fi
-
-if ! curl -s -o /dev/null --max-time 2 "${SERVER%/inference}/"; then
-  echo "dictate: whisper server is not reachable at $SERVER" >&2
-  exit 1
-fi
-
-setsid "$0" --loop >/dev/null 2>&1 &
+case "${1:-}" in
+  "") toggle ;;
+  --loop) run_loop ;;
+  --engines) list ;;
+  --use) [[ -n "${2:-}" ]] || { list; exit 2; }; use "$2" ;;
+  --file) # print the text of a recording: the quick way to compare engines
+    [[ -f "${2:-}" ]] || fail "usage: dictate --file AUDIO [ENGINE]"
+    name="${3:-$ENGINE}"
+    installed "$name" || fail "no engine \"$name\""
+    engine "$name" check || exit 1
+    ffmpeg -nostdin -v error -i "$2" -f s16le -ar 16000 -ac 1 - | engine "$name" run | tr -d '\n'
+    echo ;;
+  *) echo "usage: dictate [--engines | --use ENGINE | --file AUDIO [ENGINE]]" >&2; exit 2 ;;
+esac

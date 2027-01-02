@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# tinyasr engine: streams on the CPU, no server. See ../README.md for the commands.
+# Settings: DICTATE_SETTLE, DICTATE_TINYASR_MODEL
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+DATA="$HOME/.local/share/tinyasr"
+MODEL="${DICTATE_TINYASR_MODEL:-$DATA/en-ru-uk.tzf}"
+
+case "${1:-}" in
+  check)
+    for f in "$HERE/dictate-stream" "$MODEL" "$DATA/silero_vad.onnx"; do
+      [[ -f "$f" ]] || { echo "missing $f — run ./install.sh tinyasr" >&2; exit 1; }
+    done ;;
+  run) exec "$HERE/dictate-stream" "$MODEL" "$DATA/silero_vad.onnx" "${DICTATE_SETTLE:-3}" ;;
+  start|stop) ;;
+  *) echo "usage: engine check|start|stop|run" >&2; exit 2 ;;
+esac

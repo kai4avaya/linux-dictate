@@ -1,0 +1,13 @@
+[package]
+name = "dictate-stream"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Fetched by install.sh at a pinned commit (the upstream repo holds >1 GB of models, so not a git dependency).
+tinyasr = { path = "vendor/tinyasr" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
